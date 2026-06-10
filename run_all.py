@@ -4,7 +4,14 @@ import urllib.parse
 import os
 import numpy as np
 import tempfile
+import argparse
 from gann_swing_analysis import process_symbol
+
+parser = argparse.ArgumentParser(description="Run Gann Swing backtests for all symbols")
+parser.add_argument("--bias-mode", choices=["intraday_4h", "daily_snapshot"], default="intraday_4h",
+                    help="Bias mode to use: 'intraday_4h' or 'daily_snapshot'")
+args = parser.parse_args()
+bias_mode = args.bias_mode
 
 symbols = [
     "1000BONKUSDT_1m", "1000PEPEUSDT_1m", "1000SHIBUSDT_1m", "AAVEUSDT_1m", 
@@ -35,8 +42,8 @@ for table in symbols:
                 for chunk in r.iter_content(chunk_size=8192):
                     temp_file.write(chunk)
                     
-        print(f"[{table}] Running strategy...")
-        trades = process_symbol(temp_filename)
+        print(f"[{table}] Running strategy in {bias_mode} mode...")
+        trades = process_symbol(temp_filename, bias_mode=bias_mode)
         
         if len(trades) > 0:
             total_trades = len(trades)
@@ -66,9 +73,10 @@ for table in symbols:
 
 if all_summary:
     summary_df = pd.DataFrame(all_summary)
-    print("\n===== ALL SYMBOLS SUMMARY =====")
+    print(f"\n===== ALL SYMBOLS SUMMARY ({bias_mode}) =====")
     print(summary_df.to_string(index=False))
     print("===============================\n")
-    summary_df.to_csv("backtest_summary.csv", index=False)
-    print("Summary saved to backtest_summary.csv")
+    summary_filename = "backtest_summary.csv" if bias_mode == "intraday_4h" else f"backtest_summary_{bias_mode}.csv"
+    summary_df.to_csv(summary_filename, index=False)
+    print(f"Summary saved to {summary_filename}")
 

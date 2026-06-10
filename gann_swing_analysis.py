@@ -4,6 +4,25 @@ import os
 import time
 from datetime import timedelta
 
+# Load ML Filter on startup
+from ml.filter import load_filter, score as ml_score
+from ml.crypto_features import (
+    build_daily_features,
+    build_15m_features,
+    make_signal_features,
+)
+
+ML_MODEL_PATH = os.path.join(os.path.dirname(__file__), "ml", "models", "lgb_2026H1.txt")
+ML_FILTER = None
+if os.path.exists(ML_MODEL_PATH):
+    try:
+        ML_FILTER = load_filter(ML_MODEL_PATH)
+        print(f"Loaded ML Filter from {ML_MODEL_PATH}")
+    except Exception as e:
+        print(f"Error loading ML Filter: {e}")
+else:
+    print(f"ML Model file not found at {ML_MODEL_PATH}")
+
 def calculate_gann_f1_swing(df_4h):
     """
     Implements the PineScript Gann F1 Swing logic.
@@ -162,14 +181,25 @@ def calculate_gann_f1_swing(df_4h):
 
     return bias_map
 
-def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map):
+def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_threshold=0.10, daily_feats=None, intraday_feats=None):
     """
     Simulates trades using concurrent positions matching the QC model.
     """
+    if ml_filter is not None:
+        dropped = ml_filter.extras.get("dropped_coins", [])
+        norm_sym = symbol.split('_')[0]
+        if norm_sym in dropped or f"{norm_sym}USDT" in dropped:
+            print(f"[{symbol}] Symbol is in dropped_coins list. Skipping all trades.")
+            return []
+
     active_positions = []
     is_armed = True
     entries_today = 0
     current_day = None
+    
+    period_open = None
+    intraday_high = None
+    intraday_low = None
     
     trades = []
     
@@ -186,7 +216,7 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map):
     
     prev_close = None
     
-    for row in df_1m.itertuples():
+    for k, row in enumerate(df_1m.itertuples()):
         t = row[idx_timestamp]
         o = row[idx_open]
         h = row[idx_high]
@@ -202,6 +232,16 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map):
             current_day = date
             entries_today = 0
             is_armed = True
+            period_open = o
+            intraday_high = h
+            intraday_low = l
+        else:
+            if period_open is None:
+                period_open = o
+            if intraday_high is None or h > intraday_high:
+                intraday_high = h
+            if intraday_low is None or l < intraday_low:
+                intraday_low = l
             
         if prev_close is None:
             prev_close = c
@@ -367,6 +407,37 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map):
                 sl = pdl
                 risk = entry_price - sl
                 if risk > 0:
+                    # ML filter gate (if active)
+                    if ml_filter is not None:
+                        feat = make_signal_features(
+                            symbol=symbol.split('_')[0],
+                            idx=k,
+                            ts=t,
+                            direction="LONG",
+                            entry=entry_price,
+                            sl=sl,
+                            risk=risk,
+                            bar_o=o,
+                            bar_h=h,
+                            bar_l=l,
+                            period_open=period_open,
+                            intraday_high=intraday_high,
+                            intraday_low=intraday_low,
+                            pdh=pdh,
+                            pdl=pdl,
+                            daily_feats=daily_feats,
+                            intraday_feats=intraday_feats,
+                        )
+                        feat["bias_tf"] = "4H"
+                        feat["trail"] = 1
+                        
+                        pred = ml_score(ml_filter, feat)
+                        
+                        if pred < ml_threshold:
+                            is_armed = False
+                            prev_close = c
+                            continue
+                            
                     tp1 = entry_price + risk
                     tp2 = entry_price + 3 * risk
                     new_pos = {
@@ -390,6 +461,37 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map):
                 sl = pdh
                 risk = sl - entry_price
                 if risk > 0:
+                    # ML filter gate (if active)
+                    if ml_filter is not None:
+                        feat = make_signal_features(
+                            symbol=symbol.split('_')[0],
+                            idx=k,
+                            ts=t,
+                            direction="SHORT",
+                            entry=entry_price,
+                            sl=sl,
+                            risk=risk,
+                            bar_o=o,
+                            bar_h=h,
+                            bar_l=l,
+                            period_open=period_open,
+                            intraday_high=intraday_high,
+                            intraday_low=intraday_low,
+                            pdh=pdh,
+                            pdl=pdl,
+                            daily_feats=daily_feats,
+                            intraday_feats=intraday_feats,
+                        )
+                        feat["bias_tf"] = "4H"
+                        feat["trail"] = 1
+                        
+                        pred = ml_score(ml_filter, feat)
+                        
+                        if pred < ml_threshold:
+                            is_armed = False
+                            prev_close = c
+                            continue
+
                     tp1 = entry_price - risk
                     tp2 = entry_price - 3 * risk
                     new_pos = {
@@ -554,9 +656,19 @@ def format_trades_to_qc(symbol, trades_list):
         
     return df_out
 
-def process_symbol(filename):
+def process_symbol(filename, ml_filter=ML_FILTER, ml_threshold=0.10, bias_mode="intraday_4h"):
     symbol = os.path.basename(filename).split('_')[0]
     
+    # Check if symbol is in dropped_coins list
+    if ml_filter is not None:
+        dropped = ml_filter.extras.get("dropped_coins", [])
+        if symbol in dropped or f"{symbol}USDT" in dropped:
+            print(f"[{symbol}] Symbol is in dropped_coins list. Skipping all trades.")
+            trades_df = pd.DataFrame()
+            os.makedirs("trades", exist_ok=True)
+            trades_df.to_csv(f"trades/{symbol}_trades.csv", index=False)
+            return trades_df
+
     print(f"[{symbol}] Running backtest simulation...")
     df = pd.read_csv(filename)
     df['timestamp'] = pd.to_datetime(df['timestamp'])
@@ -589,19 +701,70 @@ def process_symbol(filename):
         pdh_pdl_map[curr_date] = (prev_row['high'], prev_row['low'])
         
     # Map variables
-    df['target_4h'] = df['floor_4h'] - pd.Timedelta(hours=4)
-    df['active_bias'] = df['target_4h'].map(bias_map).fillna("NEUTRAL")
+    if bias_mode == "daily_snapshot":
+        # Check if bias_map keys are tz-aware
+        sample_key = next(iter(bias_map.keys())) if bias_map else None
+        is_tz_aware = (sample_key is not None and sample_key.tzinfo is not None)
+        
+        daily_bias_map = {}
+        unique_dates = df['date'].unique()
+        unique_dates = sorted(unique_dates)
+        for d in unique_dates:
+            cutoff = pd.Timestamp(d) - pd.Timedelta(hours=4)
+            if is_tz_aware:
+                cutoff = cutoff.tz_localize(sample_key.tzinfo)
+            eligible_times = [t for t in bias_map.keys() if t <= cutoff]
+            if eligible_times:
+                latest_time = max(eligible_times)
+                daily_bias_map[d] = bias_map[latest_time]
+            else:
+                daily_bias_map[d] = "NEUTRAL"
+        df['active_bias'] = df['date'].map(daily_bias_map).fillna("NEUTRAL")
+    else:
+        df['target_4h'] = df['floor_4h'] - pd.Timedelta(hours=4)
+        df['active_bias'] = df['target_4h'].map(bias_map).fillna("NEUTRAL")
     
-    df['pdh_pdl'] = df['date'].map(pdh_pdl_map)
-    df = df[df['pdh_pdl'].notna()].copy()
-    df['PDH'] = df['pdh_pdl'].apply(lambda x: x[0])
-    df['PDL'] = df['pdh_pdl'].apply(lambda x: x[1])
-    df.drop(columns=['pdh_pdl'], inplace=True)
+    df['PDH'] = df['date'].map(pdh_pdl_map).apply(lambda x: x[0] if isinstance(x, tuple) else np.nan)
+    df['PDL'] = df['date'].map(pdh_pdl_map).apply(lambda x: x[1] if isinstance(x, tuple) else np.nan)
+    
+    # Filter out rows where PDH/PDL are not available
+    df = df[df['PDH'].notna() & df['PDL'].notna()].copy()
     df.sort_values('timestamp', inplace=True)
     
-    trades_list = run_backtest_qc(symbol, df, bias_map, pdh_pdl_map)
+    # Compute ML features if ML filter is active
+    daily_feats = None
+    intraday_feats = None
+    if ml_filter is not None:
+        # Prepare daily features dataframe
+        df_daily_feats = df.groupby('date').agg({
+            'open': 'first',
+            'high': 'max',
+            'low': 'min',
+            'close': 'last'
+        }).reset_index().rename(columns={'date': 'time'})
+        df_daily_feats['time'] = pd.to_datetime(df_daily_feats['time'])
+        df_daily_feats.sort_values('time', inplace=True)
+        df_daily_feats.reset_index(drop=True, inplace=True)
+        
+        daily_feats = build_daily_features(df_daily_feats)
+        
+        # Prepare 15m features dataframe
+        df_1m_for_feats = df.rename(columns={'timestamp': 'time'})
+        intraday_feats = build_15m_features(df_1m_for_feats)
+        
+    trades_list = run_backtest_qc(
+        symbol=symbol,
+        df_1m=df,
+        bias_map=bias_map,
+        pdh_pdl_map=pdh_pdl_map,
+        ml_filter=ml_filter,
+        ml_threshold=ml_threshold,
+        daily_feats=daily_feats,
+        intraday_feats=intraday_feats
+    )
     trades_df = format_trades_to_qc(symbol, trades_list)
     
+    os.makedirs("trades", exist_ok=True)
     trades_df.to_csv(f"trades/{symbol}_trades.csv", index=False)
     print(f"[{symbol}] Completed backtest simulation. Found {len(trades_df)} rows of trades.")
     
@@ -626,12 +789,19 @@ def process_symbol(filename):
     return trades_df
 
 if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description="Run Gann Swing backtests for selected files")
+    parser.add_argument("--bias-mode", choices=["intraday_4h", "daily_snapshot"], default="intraday_4h",
+                        help="Bias mode to use: 'intraday_4h' or 'daily_snapshot'")
+    args = parser.parse_args()
+    bias_mode = args.bias_mode
+
     csv_files = ['1000PEPEUSDT_1m.csv', 'BNBUSDT_1m.csv', 'SOLUSDT_1m.csv']
     all_summary = []
     
     for f in csv_files:
         if os.path.exists(f):
-            trades = process_symbol(f)
+            trades = process_symbol(f, bias_mode=bias_mode)
             if len(trades) > 0:
                 total_trades = len(trades)
                 wins = trades[trades['r_multiple'] > 0]
@@ -652,7 +822,8 @@ if __name__ == '__main__':
             
     if all_summary:
         summary_df = pd.DataFrame(all_summary)
-        print("\n===== ALL SYMBOLS SUMMARY =====")
+        print(f"\n===== ALL SYMBOLS SUMMARY ({bias_mode}) =====")
         print(summary_df.to_string(index=False))
         print("===============================\n")
-        summary_df.to_csv("backtest_summary.csv", index=False)
+        summary_filename = "backtest_summary.csv" if bias_mode == "intraday_4h" else f"backtest_summary_{bias_mode}.csv"
+        summary_df.to_csv(summary_filename, index=False)
