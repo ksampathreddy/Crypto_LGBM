@@ -11,6 +11,72 @@ from ml.crypto_features import (
     build_15m_features,
     make_signal_features,
 )
+from ml.asset_class import asset_class_for
+
+def compute_funding_features(funding_hist: pd.DataFrame | None, signal_time: pd.Timestamp, direction: str) -> dict:
+    """Computes 8 funding features matching binance_funding.py logic."""
+    nan = float("nan")
+    nan_dict = {
+        "funding_now": nan, "funding_24h_mean": nan, "funding_3d_mean": nan,
+        "funding_7d_mean": nan, "funding_zscore_30d": nan,
+        "funding_abs_pctile_30d": nan, "funding_trend_3d": nan, "funding_x_dir": nan,
+    }
+    if funding_hist is None or funding_hist.empty:
+        return nan_dict
+
+    # Make sure signal_time is tz-aware UTC
+    if signal_time.tzinfo is None:
+        signal_time = signal_time.tz_localize("UTC")
+
+    # Filter to history strictly before signal_time (non-inclusive)
+    pre = funding_hist[funding_hist["timestamp"] < signal_time].copy()
+    if pre.empty:
+        return nan_dict
+
+    pre = pre.sort_values("timestamp").reset_index(drop=True)
+    rate = pre["funding_rate"]
+
+    funding_now = float(rate.iloc[-1])
+    funding_24h_mean = float(rate.tail(3).mean())
+    funding_3d_mean  = float(rate.tail(9).mean())
+    funding_7d_mean  = float(rate.tail(21).mean())
+
+    # 30d zscore and percentile (requires >= 10 readings)
+    tail30 = rate.tail(90)
+    if len(tail30) >= 10:
+        m30 = float(tail30.mean())
+        s30 = float(tail30.std())
+        zscore = (funding_now - m30) / s30 if s30 != 0 else nan
+        
+        # _abs_percentile
+        v = abs(tail30.iloc[-1])
+        abs_pctile = float((np.abs(tail30.values) <= v).sum()) / len(tail30)
+    else:
+        zscore = nan
+        abs_pctile = nan
+
+    # 3d slope (needs >= 3 readings)
+    tail9 = rate.tail(9)
+    if len(tail9) >= 3 and tail9.std() != 0:
+        x = np.arange(len(tail9))
+        trend = float(np.polyfit(x, tail9.values, 1)[0]) / (tail9.std() + 1e-12)
+    else:
+        trend = 0.0
+
+    dir_sign = 1.0 if str(direction).upper() == "LONG" else (-1.0 if str(direction).upper() == "SHORT" else 0.0)
+    x_dir = funding_now * dir_sign
+
+    return {
+        "funding_now": funding_now,
+        "funding_24h_mean": funding_24h_mean,
+        "funding_3d_mean": funding_3d_mean,
+        "funding_7d_mean": funding_7d_mean,
+        "funding_zscore_30d": float(zscore) if pd.notna(zscore) else nan,
+        "funding_abs_pctile_30d": float(abs_pctile) if pd.notna(abs_pctile) else nan,
+        "funding_trend_3d": float(trend),
+        "funding_x_dir": float(x_dir),
+    }
+
 
 ML_MODEL_PATH = os.path.join(os.path.dirname(__file__), "ml", "models", "lgb_2026H1.txt")
 ML_FILTER = None
@@ -181,9 +247,9 @@ def calculate_gann_f1_swing(df_4h):
 
     return bias_map
 
-def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_threshold=0.10, daily_feats=None, intraday_feats=None):
+def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_threshold=0.10, daily_feats=None, intraday_feats=None, retrace_enabled=False, max_re_entries=4, sl_atr_mult=0.0, funding_hist=None, bias_mode="intraday_4h"):
     """
-    Simulates trades using concurrent positions matching the QC model.
+    Simulates trades using concurrent positions matching the QC model, matching crypto strategy logic.
     """
     if ml_filter is not None:
         dropped = ml_filter.extras.get("dropped_coins", [])
@@ -193,13 +259,19 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_thr
             return []
 
     active_positions = []
-    is_armed = True
     entries_today = 0
     current_day = None
     
     period_open = None
     intraday_high = None
     intraday_low = None
+    
+    # Retrace / same-direction tracking variables matching crypto logic
+    re_arm_long = False
+    re_arm_short = False
+    re_entries_today = 0
+    first_entry_time_today = None
+    last_entry_dir = None
     
     trades = []
     
@@ -213,6 +285,7 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_thr
     idx_date = cols.index('date') + 1
     idx_pdh = cols.index('PDH') + 1
     idx_pdl = cols.index('PDL') + 1
+    idx_atr14 = cols.index('ATR14') + 1 if 'ATR14' in cols else None
     
     prev_close = None
     
@@ -231,10 +304,15 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_thr
         if current_day != date:
             current_day = date
             entries_today = 0
-            is_armed = True
             period_open = o
             intraday_high = h
             intraday_low = l
+            
+            # Reset daily retrace / tracking state
+            re_arm_long = False
+            re_arm_short = False
+            re_entries_today = 0
+            first_entry_time_today = None
         else:
             if period_open is None:
                 period_open = o
@@ -247,7 +325,7 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_thr
             prev_close = c
             continue
             
-        # 1. Update active trades
+        # 1. Update active trades (SL/TP/BE checks; no bias-based flip exits)
         still_active = []
         for pos in active_positions:
             exits = []
@@ -256,21 +334,7 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_thr
             tp1 = pos['tp1']
             tp2 = pos['tp2']
             
-            # Check FLIP exit
-            is_flip = (pos['entry_time'].date() == date) and (
-                (pos['type'] == 'LONG' and bias == 'SHORT') or
-                (pos['type'] == 'SHORT' and bias == 'LONG')
-            )
-            
-            if is_flip:
-                if pos['lot1_active']:
-                    exits.append(('lot1', o, 'FLIP'))
-                    pos['lot1_active'] = False
-                if pos['lot2_active']:
-                    exits.append(('lot2', o, 'FLIP'))
-                    pos['lot2_active'] = False
-                is_armed = True
-            elif pos['type'] == 'LONG':
+            if pos['type'] == 'LONG':
                 if pos['lot1_active']:
                     if o <= sl:
                         exits.append(('lot1', o, 'SL'))
@@ -390,126 +454,253 @@ def run_backtest_qc(symbol, df_1m, bias_map, pdh_pdl_map, ml_filter=None, ml_thr
                 still_active.append(pos)
         active_positions = still_active
         
-        # 2. Re-arming check
-        if not is_armed:
-            if bias == "LONG":
-                if c < pdh:
-                    is_armed = True
-            elif bias == "SHORT":
-                if c > pdl:
-                    is_armed = True
-                    
-        # 3. Entries check
-        if is_armed and entries_today < 5:
+        # 2. Entries check
+        if bias != "NEUTRAL":
             # Check LONG entry
             if bias == "LONG" and prev_close < pdh and h >= pdh:
-                entry_price = max(o, pdh)
-                sl = pdl
-                risk = entry_price - sl
-                if risk > 0:
-                    # ML filter gate (if active)
-                    if ml_filter is not None:
-                        feat = make_signal_features(
-                            symbol=symbol.split('_')[0],
-                            idx=k,
-                            ts=t,
-                            direction="LONG",
-                            entry=entry_price,
-                            sl=sl,
-                            risk=risk,
-                            bar_o=o,
-                            bar_h=h,
-                            bar_l=l,
-                            period_open=period_open,
-                            intraday_high=intraday_high,
-                            intraday_low=intraday_low,
-                            pdh=pdh,
-                            pdl=pdl,
-                            daily_feats=daily_feats,
-                            intraday_feats=intraday_feats,
-                        )
-                        feat["bias_tf"] = "4H"
-                        feat["trail"] = 1
+                already_traded_today = (entries_today > 0)
+                is_flip = already_traded_today and last_entry_dir is not None and last_entry_dir != "LONG"
+                is_retrace = False
+                
+                allowed = True
+                if already_traded_today and not is_flip:
+                    if not retrace_enabled:
+                        allowed = False
+                    elif re_entries_today >= max_re_entries:
+                        allowed = False
+                    elif not re_arm_long:
+                        allowed = False
+                    else:
+                        is_retrace = True
                         
-                        pred = ml_score(ml_filter, feat)
-                        
-                        if pred < ml_threshold:
-                            is_armed = False
-                            prev_close = c
-                            continue
+                if allowed:
+                    entry_price = pdh
+                    atr_val = row[idx_atr14] if idx_atr14 is not None else np.nan
+                    if sl_atr_mult > 0 and pd.notna(atr_val) and atr_val > 0:
+                        sl = entry_price - sl_atr_mult * atr_val
+                    else:
+                        sl = pdl
+                    risk = entry_price - sl
+                    
+                    if risk > 0:
+                        # ML filter gate (if active)
+                        if ml_filter is not None:
+                            feat = make_signal_features(
+                                symbol=symbol.split('_')[0],
+                                idx=k,
+                                ts=t,
+                                direction="LONG",
+                                entry=entry_price,
+                                sl=sl,
+                                risk=risk,
+                                bar_o=o,
+                                bar_h=h,
+                                bar_l=l,
+                                period_open=period_open,
+                                intraday_high=intraday_high,
+                                intraday_low=intraday_low,
+                                pdh=pdh,
+                                pdl=pdl,
+                                daily_feats=daily_feats,
+                                intraday_feats=intraday_feats,
+                            )
+                            feat["bias_tf"] = "4H" if bias_mode == "intraday_4h" else "1D"
+                            feat["trail"] = 1
+                            feat["asset_class"] = asset_class_for(symbol.split('_')[0])
+                            feat["is_retrace_reentry"] = 1 if is_retrace else 0
+                            feat["retrace_seq"] = re_entries_today + 1 if is_retrace else 0
                             
-                    tp1 = entry_price + risk
-                    tp2 = entry_price + 3 * risk
-                    new_pos = {
-                        'symbol': symbol,
-                        'type': 'LONG',
-                        'entry_time': t,
-                        'entry_price': entry_price,
-                        'sl': sl,
-                        'risk': risk,
-                        'tp1': tp1,
-                        'tp2': tp2,
-                        'lot1_active': True,
-                        'lot2_active': True
-                    }
-                    active_positions.append(new_pos)
-                    is_armed = False
-                    entries_today += 1
+                            if is_retrace and first_entry_time_today is not None:
+                                elapsed = (t - first_entry_time_today).total_seconds()
+                                feat["bars_since_first_entry"] = int(max(0, elapsed // 60))
+                            else:
+                                feat["bars_since_first_entry"] = 0
+                                
+                            # Add funding rate features (all NaN)
+                            feat.update(compute_funding_features(funding_hist, t, "LONG"))
+                            
+                            pred = ml_score(ml_filter, feat)
+                            
+                            if pred < ml_threshold:
+                                prev_close = c
+                                continue
+                                
+                        tp1 = entry_price + risk
+                        tp2 = entry_price + 3 * risk
+                        new_pos = {
+                            'symbol': symbol,
+                            'type': 'LONG',
+                            'entry_time': t,
+                            'entry_price': entry_price,
+                            'sl': sl,
+                            'risk': risk,
+                            'tp1': tp1,
+                            'tp2': tp2,
+                            'lot1_active': True,
+                            'lot2_active': True
+                        }
+                        
+                        # Handle opposite breakout flip (close existing first)
+                        if is_flip:
+                            for pos in active_positions:
+                                exits = []
+                                if pos['lot1_active']:
+                                    exits.append(('lot1', entry_price, 'FLIP'))
+                                    pos['lot1_active'] = False
+                                if pos['lot2_active']:
+                                    exits.append(('lot2', entry_price, 'FLIP'))
+                                    pos['lot2_active'] = False
+                                if exits:
+                                    for lot_name, exit_px, exit_type in exits:
+                                        if lot_name == 'lot1':
+                                            pos['exit_time_lot1'] = t
+                                            pos['exit_price_lot1'] = exit_px
+                                            pos['exit_type_lot1'] = exit_type
+                                        elif lot_name == 'lot2':
+                                            pos['exit_time_lot2'] = t
+                                            pos['exit_price_lot2'] = exit_px
+                                            pos['exit_type_lot2'] = exit_type
+                                    trades.append(pos)
+                            active_positions = []
+                            
+                        active_positions.append(new_pos)
+                        
+                        # Update tracking variables
+                        if is_retrace:
+                            re_entries_today += 1
+                            re_arm_long = False
+                        else:
+                            first_entry_time_today = t
+                            
+                        last_entry_dir = "LONG"
+                        entries_today += 1
+                        
             # Check SHORT entry
             elif bias == "SHORT" and prev_close > pdl and l <= pdl:
-                entry_price = min(o, pdl)
-                sl = pdh
-                risk = sl - entry_price
-                if risk > 0:
-                    # ML filter gate (if active)
-                    if ml_filter is not None:
-                        feat = make_signal_features(
-                            symbol=symbol.split('_')[0],
-                            idx=k,
-                            ts=t,
-                            direction="SHORT",
-                            entry=entry_price,
-                            sl=sl,
-                            risk=risk,
-                            bar_o=o,
-                            bar_h=h,
-                            bar_l=l,
-                            period_open=period_open,
-                            intraday_high=intraday_high,
-                            intraday_low=intraday_low,
-                            pdh=pdh,
-                            pdl=pdl,
-                            daily_feats=daily_feats,
-                            intraday_feats=intraday_feats,
-                        )
-                        feat["bias_tf"] = "4H"
-                        feat["trail"] = 1
+                already_traded_today = (entries_today > 0)
+                is_flip = already_traded_today and last_entry_dir is not None and last_entry_dir != "SHORT"
+                is_retrace = False
+                
+                allowed = True
+                if already_traded_today and not is_flip:
+                    if not retrace_enabled:
+                        allowed = False
+                    elif re_entries_today >= max_re_entries:
+                        allowed = False
+                    elif not re_arm_short:
+                        allowed = False
+                    else:
+                        is_retrace = True
                         
-                        pred = ml_score(ml_filter, feat)
-                        
-                        if pred < ml_threshold:
-                            is_armed = False
-                            prev_close = c
-                            continue
-
-                    tp1 = entry_price - risk
-                    tp2 = entry_price - 3 * risk
-                    new_pos = {
-                        'symbol': symbol,
-                        'type': 'SHORT',
-                        'entry_time': t,
-                        'entry_price': entry_price,
-                        'sl': sl,
-                        'risk': risk,
-                        'tp1': tp1,
-                        'tp2': tp2,
-                        'lot1_active': True,
-                        'lot2_active': True
-                    }
-                    active_positions.append(new_pos)
-                    is_armed = False
-                    entries_today += 1
+                if allowed:
+                    entry_price = pdl
+                    atr_val = row[idx_atr14] if idx_atr14 is not None else np.nan
+                    if sl_atr_mult > 0 and pd.notna(atr_val) and atr_val > 0:
+                        sl = entry_price + sl_atr_mult * atr_val
+                    else:
+                        sl = pdh
+                    risk = sl - entry_price
                     
+                    if risk > 0:
+                        # ML filter gate (if active)
+                        if ml_filter is not None:
+                            feat = make_signal_features(
+                                symbol=symbol.split('_')[0],
+                                idx=k,
+                                ts=t,
+                                direction="SHORT",
+                                entry=entry_price,
+                                sl=sl,
+                                risk=risk,
+                                bar_o=o,
+                                bar_h=h,
+                                bar_l=l,
+                                period_open=period_open,
+                                intraday_high=intraday_high,
+                                intraday_low=intraday_low,
+                                pdh=pdh,
+                                pdl=pdl,
+                                daily_feats=daily_feats,
+                                intraday_feats=intraday_feats,
+                            )
+                            feat["bias_tf"] = "4H" if bias_mode == "intraday_4h" else "1D"
+                            feat["trail"] = 1
+                            feat["asset_class"] = asset_class_for(symbol.split('_')[0])
+                            feat["is_retrace_reentry"] = 1 if is_retrace else 0
+                            feat["retrace_seq"] = re_entries_today + 1 if is_retrace else 0
+                            
+                            if is_retrace and first_entry_time_today is not None:
+                                elapsed = (t - first_entry_time_today).total_seconds()
+                                feat["bars_since_first_entry"] = int(max(0, elapsed // 60))
+                            else:
+                                feat["bars_since_first_entry"] = 0
+                                
+                            # Add funding rate features (all NaN)
+                            feat.update(compute_funding_features(funding_hist, t, "SHORT"))
+                            
+                            pred = ml_score(ml_filter, feat)
+                            
+                            if pred < ml_threshold:
+                                prev_close = c
+                                continue
+                                
+                        tp1 = entry_price - risk
+                        tp2 = entry_price - 3 * risk
+                        new_pos = {
+                            'symbol': symbol,
+                            'type': 'SHORT',
+                            'entry_time': t,
+                            'entry_price': entry_price,
+                            'sl': sl,
+                            'risk': risk,
+                            'tp1': tp1,
+                            'tp2': tp2,
+                            'lot1_active': True,
+                            'lot2_active': True
+                        }
+                        
+                        # Handle opposite breakout flip (close existing first)
+                        if is_flip:
+                            for pos in active_positions:
+                                exits = []
+                                if pos['lot1_active']:
+                                    exits.append(('lot1', entry_price, 'FLIP'))
+                                    pos['lot1_active'] = False
+                                if pos['lot2_active']:
+                                    exits.append(('lot2', entry_price, 'FLIP'))
+                                    pos['lot2_active'] = False
+                                if exits:
+                                    for lot_name, exit_px, exit_type in exits:
+                                        if lot_name == 'lot1':
+                                            pos['exit_time_lot1'] = t
+                                            pos['exit_price_lot1'] = exit_px
+                                            pos['exit_type_lot1'] = exit_type
+                                        elif lot_name == 'lot2':
+                                            pos['exit_time_lot2'] = t
+                                            pos['exit_price_lot2'] = exit_px
+                                            pos['exit_type_lot2'] = exit_type
+                                    trades.append(pos)
+                            active_positions = []
+                            
+                        active_positions.append(new_pos)
+                        
+                        # Update tracking variables
+                        if is_retrace:
+                            re_entries_today += 1
+                            re_arm_short = False
+                        else:
+                            first_entry_time_today = t
+                            
+                        last_entry_dir = "SHORT"
+                        entries_today += 1
+                        
+        # Retrace arm checks at the end of bar close
+        if retrace_enabled and last_entry_dir is not None:
+            if last_entry_dir == "LONG" and not re_arm_long and c < pdh:
+                re_arm_long = True
+            elif last_entry_dir == "SHORT" and not re_arm_short and c > pdl:
+                re_arm_short = True
+                
         prev_close = c
         
     return trades
@@ -656,7 +847,7 @@ def format_trades_to_qc(symbol, trades_list):
         
     return df_out
 
-def process_symbol(filename, ml_filter=ML_FILTER, ml_threshold=0.10, bias_mode="intraday_4h"):
+def process_symbol(filename, ml_filter=ML_FILTER, ml_threshold=0.10, bias_mode="intraday_4h", retrace_enabled=True, max_re_entries=4, sl_atr_mult=0.0, funding_hist=None):
     symbol = os.path.basename(filename).split('_')[0]
     
     # Check if symbol is in dropped_coins list
@@ -665,8 +856,9 @@ def process_symbol(filename, ml_filter=ML_FILTER, ml_threshold=0.10, bias_mode="
         if symbol in dropped or f"{symbol}USDT" in dropped:
             print(f"[{symbol}] Symbol is in dropped_coins list. Skipping all trades.")
             trades_df = pd.DataFrame()
-            os.makedirs("trades", exist_ok=True)
-            trades_df.to_csv(f"trades/{symbol}_trades.csv", index=False)
+            trades_dir = "trades_ml" if ml_filter is not None else "trades_no_ml"
+            os.makedirs(trades_dir, exist_ok=True)
+            trades_df.to_csv(f"{trades_dir}/{symbol}_trades.csv", index=False)
             return trades_df
 
     print(f"[{symbol}] Running backtest simulation...")
@@ -690,15 +882,26 @@ def process_symbol(filename, ml_filter=ML_FILTER, ml_threshold=0.10, bias_mode="
     # Daily ranges
     df['date'] = df['timestamp'].dt.date
     df_daily = df.groupby('date').agg({
+        'open': 'first',
         'high': 'max',
-        'low': 'min'
+        'low': 'min',
+        'close': 'last'
     }).reset_index().sort_values('date').reset_index(drop=True)
+    
+    # Calculate daily ATR14 using Simple Moving Average (SMA) over 14 periods for SL matching live strategy
+    df_daily['prev_close'] = df_daily['close'].shift(1)
+    df_daily['tr'] = pd.concat([
+        df_daily['high'] - df_daily['low'],
+        (df_daily['high'] - df_daily['prev_close']).abs(),
+        (df_daily['low'] - df_daily['prev_close']).abs()
+    ], axis=1).max(axis=1)
+    df_daily['atr14'] = df_daily['tr'].rolling(14).mean()
     
     pdh_pdl_map = {}
     for i in range(1, len(df_daily)):
         curr_date = df_daily.loc[i, 'date']
         prev_row = df_daily.loc[i - 1]
-        pdh_pdl_map[curr_date] = (prev_row['high'], prev_row['low'])
+        pdh_pdl_map[curr_date] = (prev_row['high'], prev_row['low'], prev_row['atr14'])
         
     # Map variables
     if bias_mode == "daily_snapshot":
@@ -726,6 +929,7 @@ def process_symbol(filename, ml_filter=ML_FILTER, ml_threshold=0.10, bias_mode="
     
     df['PDH'] = df['date'].map(pdh_pdl_map).apply(lambda x: x[0] if isinstance(x, tuple) else np.nan)
     df['PDL'] = df['date'].map(pdh_pdl_map).apply(lambda x: x[1] if isinstance(x, tuple) else np.nan)
+    df['ATR14'] = df['date'].map(pdh_pdl_map).apply(lambda x: x[2] if isinstance(x, tuple) else np.nan)
     
     # Filter out rows where PDH/PDL are not available
     df = df[df['PDH'].notna() & df['PDL'].notna()].copy()
@@ -760,12 +964,18 @@ def process_symbol(filename, ml_filter=ML_FILTER, ml_threshold=0.10, bias_mode="
         ml_filter=ml_filter,
         ml_threshold=ml_threshold,
         daily_feats=daily_feats,
-        intraday_feats=intraday_feats
+        intraday_feats=intraday_feats,
+        retrace_enabled=retrace_enabled,
+        max_re_entries=max_re_entries,
+        sl_atr_mult=sl_atr_mult,
+        funding_hist=funding_hist,
+        bias_mode=bias_mode
     )
     trades_df = format_trades_to_qc(symbol, trades_list)
     
-    os.makedirs("trades", exist_ok=True)
-    trades_df.to_csv(f"trades/{symbol}_trades.csv", index=False)
+    trades_dir = "trades_ml" if ml_filter is not None else "trades_no_ml"
+    os.makedirs(trades_dir, exist_ok=True)
+    trades_df.to_csv(f"{trades_dir}/{symbol}_trades.csv", index=False)
     print(f"[{symbol}] Completed backtest simulation. Found {len(trades_df)} rows of trades.")
     
     # Print metrics
@@ -793,15 +1003,37 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Run Gann Swing backtests for selected files")
     parser.add_argument("--bias-mode", choices=["intraday_4h", "daily_snapshot"], default="intraday_4h",
                         help="Bias mode to use: 'intraday_4h' or 'daily_snapshot'")
+    parser.add_argument("--no-retrace", action="store_true", default=False,
+                        help="Disable retrace re-entries")
+    parser.add_argument("--max-re-entries", type=int, default=4,
+                        help="Maximum number of retrace re-entries per day (default: 4)")
+    parser.add_argument("--sl-atr-mult", type=float, default=0.0,
+                        help="ATR multiplier for stop loss (default: 0.0, which uses Range SL)")
+    parser.add_argument("--ml-threshold", type=float, default=0.10,
+                        help="Minimum predicted net_R to take a signal (default: 0.10)")
+    parser.add_argument("--no-ml", action="store_true", default=False,
+                        help="Disable LightGBM ML filter")
     args = parser.parse_args()
     bias_mode = args.bias_mode
+    retrace_enabled = not args.no_retrace
+    max_re_entries = args.max_re_entries
+    sl_atr_mult = args.sl_atr_mult
+    ml_threshold = args.ml_threshold
 
     csv_files = ['1000PEPEUSDT_1m.csv', 'BNBUSDT_1m.csv', 'SOLUSDT_1m.csv']
     all_summary = []
     
     for f in csv_files:
         if os.path.exists(f):
-            trades = process_symbol(f, bias_mode=bias_mode)
+            trades = process_symbol(
+                f, 
+                bias_mode=bias_mode, 
+                retrace_enabled=retrace_enabled,
+                max_re_entries=max_re_entries,
+                sl_atr_mult=sl_atr_mult,
+                ml_threshold=ml_threshold,
+                ml_filter=None if args.no_ml else ML_FILTER
+            )
             if len(trades) > 0:
                 total_trades = len(trades)
                 wins = trades[trades['r_multiple'] > 0]
@@ -825,5 +1057,9 @@ if __name__ == '__main__':
         print(f"\n===== ALL SYMBOLS SUMMARY ({bias_mode}) =====")
         print(summary_df.to_string(index=False))
         print("===============================\n")
-        summary_filename = "backtest_summary.csv" if bias_mode == "intraday_4h" else f"backtest_summary_{bias_mode}.csv"
+        if args.no_ml:
+            summary_filename = "backtest_summary_no_ml.csv" if bias_mode == "intraday_4h" else f"backtest_summary_no_ml_{bias_mode}.csv"
+        else:
+            summary_filename = f"backtest_summary_ml_{ml_threshold}.csv" if bias_mode == "intraday_4h" else f"backtest_summary_ml_{ml_threshold}_{bias_mode}.csv"
         summary_df.to_csv(summary_filename, index=False)
+

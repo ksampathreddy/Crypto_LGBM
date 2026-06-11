@@ -5,13 +5,29 @@ import os
 import numpy as np
 import tempfile
 import argparse
-from gann_swing_analysis import process_symbol
+from gann_swing_analysis import process_symbol, ML_FILTER
 
 parser = argparse.ArgumentParser(description="Run Gann Swing backtests for all symbols")
 parser.add_argument("--bias-mode", choices=["intraday_4h", "daily_snapshot"], default="intraday_4h",
                     help="Bias mode to use: 'intraday_4h' or 'daily_snapshot'")
+parser.add_argument("--no-retrace", action="store_true", default=False,
+                    help="Disable retrace re-entries")
+parser.add_argument("--max-re-entries", type=int, default=4,
+                    help="Maximum number of retrace re-entries per day (default: 4)")
+parser.add_argument("--sl-atr-mult", type=float, default=0.0,
+                    help="ATR multiplier for stop loss (default: 0.0, which uses Range SL)")
+parser.add_argument("--ml-threshold", type=float, default=0.10,
+                    help="Minimum predicted net_R to take a signal (default: 0.10)")
+parser.add_argument("--no-ml", action="store_true", default=False,
+                    help="Disable LightGBM ML filter")
 args = parser.parse_args()
 bias_mode = args.bias_mode
+retrace_enabled = not args.no_retrace
+max_re_entries = args.max_re_entries
+sl_atr_mult = args.sl_atr_mult
+ml_threshold = args.ml_threshold
+no_ml = args.no_ml
+
 
 symbols = [
     "1000BONKUSDT_1m", "1000PEPEUSDT_1m", "1000SHIBUSDT_1m", "AAVEUSDT_1m", 
@@ -25,7 +41,8 @@ symbols = [
 ]
 
 all_summary = []
-os.makedirs("trades", exist_ok=True)
+trades_dir = "trades_no_ml" if no_ml else "trades_ml"
+os.makedirs(trades_dir, exist_ok=True)
 
 for table in symbols:
     temp_filename = None
@@ -43,7 +60,15 @@ for table in symbols:
                     temp_file.write(chunk)
                     
         print(f"[{table}] Running strategy in {bias_mode} mode...")
-        trades = process_symbol(temp_filename, bias_mode=bias_mode)
+        trades = process_symbol(
+            temp_filename, 
+            bias_mode=bias_mode,
+            retrace_enabled=retrace_enabled,
+            max_re_entries=max_re_entries,
+            sl_atr_mult=sl_atr_mult,
+            ml_threshold=ml_threshold,
+            ml_filter=None if no_ml else ML_FILTER
+        )
         
         if len(trades) > 0:
             total_trades = len(trades)
@@ -76,7 +101,18 @@ if all_summary:
     print(f"\n===== ALL SYMBOLS SUMMARY ({bias_mode}) =====")
     print(summary_df.to_string(index=False))
     print("===============================\n")
-    summary_filename = "backtest_summary.csv" if bias_mode == "intraday_4h" else f"backtest_summary_{bias_mode}.csv"
+    if no_ml:
+        summary_filename = "backtest_summary_no_ml.csv" if bias_mode == "intraday_4h" else f"backtest_summary_no_ml_{bias_mode}.csv"
+    else:
+        summary_filename = f"backtest_summary_ml_{ml_threshold}.csv" if bias_mode == "intraday_4h" else f"backtest_summary_ml_{ml_threshold}_{bias_mode}.csv"
     summary_df.to_csv(summary_filename, index=False)
     print(f"Summary saved to {summary_filename}")
+    
+    # Save Excel format as well
+    try:
+        excel_filename = summary_filename.replace(".csv", ".xlsx")
+        summary_df.to_excel(excel_filename, index=False)
+        print(f"Summary saved to {excel_filename}")
+    except Exception as e:
+        print(f"Could not save Excel summary: {e}")
 
